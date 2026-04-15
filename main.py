@@ -33,7 +33,7 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 # Options: 'comofod', 'forgery', 'ensemble'
 ACTIVE_MODEL = 'ensemble'  # Change this to switch between models
 IMG_SIZE_FORGERY = 128
-IMG_SIZE_COMOFOD = 224
+IMG_SIZE_COMOFOD = 128  # Updated: CoMoFoD model expects 128x128 (ELA preprocessed)
 
 # Dictionary to store models
 models = {
@@ -66,29 +66,13 @@ try:
 except Exception as e:
     print(f"⚠️  Error loading forgery model: {str(e)}")
 
-# Load CoMoFoD Model (EfficientNetB0)
+# Load CoMoFoD Model (VGG16 with ELA preprocessing)
 try:
-    base_model_comofod = EfficientNetB0(
-        weights='imagenet',
-        include_top=False,
-        input_shape=(IMG_SIZE_COMOFOD, IMG_SIZE_COMOFOD, 3)
-    )
-    
-    for layer in base_model_comofod.layers:
-        layer.trainable = False
-    
-    models['comofod'] = Sequential([
-        base_model_comofod,
-        GlobalAveragePooling2D(),
-        Dense(128, activation='relu'),
-        Dropout(0.3),
-        Dense(1, activation='sigmoid')
-    ])
-    
-    models['comofod'].load_weights("models/comofod_model.h5")
-    print("✅ CoMoFoD Model (EfficientNetB0) loaded successfully!")
+    models['comofod'] = load_model("models/comofod_vgg16_ela.h5")
+    print("✅ CoMoFoD Model (VGG16 + ELA) loaded successfully!")
 except Exception as e:
     print(f"⚠️  Error loading CoMoFoD model: {str(e)}")
+    models['comofod'] = None
 
 # ====== LOAD EMBEDDING MODEL (NEW FEATURE) ======
 # Load Handwriting Embedding Model (MobileNetV2 - feature extractor)
@@ -125,6 +109,62 @@ def convert_to_ela(image_path, quality=90):
     ela = ImageEnhance.Brightness(ela).enhance(scale)
 
     return np.array(ela)
+
+# ====== ELA PREPROCESSING FOR COMOFOD MODEL ======
+def convert_to_ela_cv2(image_path, quality=90):
+    """
+    Error Level Analysis (ELA) preprocessing for CoMoFoD model.
+    
+    ELA detects compression artifacts which reveal copy-moved regions.
+    This function:
+    1. Loads the original image
+    2. Re-compresses at specified quality
+    3. Computes absolute difference (ELA)
+    4. Scales the difference for visualization/processing
+    
+    Args:
+        image_path: Path to input image file
+        quality: JPEG quality for re-compression (0-100, default 90)
+    
+    Returns:
+        ela: ELA image as numpy array (H, W, 3) or None if error occurs
+    """
+    try:
+        # Load original image
+        image = cv2.imread(image_path)
+        if image is None:
+            print(f"⚠️  Could not load image: {image_path}")
+            return None
+        
+        # Temporary path for re-compressed version
+        temp_path = "temp_ela_cv2.jpg"
+        
+        # Re-compress at specified quality
+        cv2.imwrite(temp_path, image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        
+        # Load the re-compressed version
+        resaved = cv2.imread(temp_path)
+        if resaved is None:
+            print(f"⚠️  Could not read re-compressed image")
+            return None
+        
+        # Compute absolute difference (ELA)
+        ela = cv2.absdiff(image, resaved).astype(np.float32)
+        
+        # Scale for better visibility/processing (amplify small differences)
+        ela = cv2.convertScaleAbs(ela, alpha=10, beta=0)
+        
+        # Clean up temp file
+        try:
+            os.remove(temp_path)
+        except:
+            pass
+        
+        return ela.astype(np.uint8)
+    
+    except Exception as e:
+        print(f"❌ ELA preprocessing failed: {str(e)}")
+        return None
 
 # ====== EMBEDDING-BASED ANOMALY DETECTION FUNCTIONS (NEW FEATURE) ======
 
@@ -394,18 +434,48 @@ def predict_with_forgery_model(img_path):
     return prediction
 
 def predict_with_comofod_model(img_path):
-    """Predict using EfficientNetB0 CoMoFoD Model (224x224)"""
-    if models['comofod'] is None:
-        print("❌ CoMoFoD model not loaded")
+    """
+    Predict using CoMoFoD Model (VGG16 with ELA preprocessing).
+    
+    This model is specifically trained to detect copy-moved forgeries
+    using Error Level Analysis (ELA) for preprocessing.
+    
+    Args:
+        img_path: Path to image file
+    
+    Returns:
+        Prediction score (float 0-1) or None if error occurs
+        - > 0.5: Likely forged
+        - < 0.5: Likely authentic
+    """
+    try:
+        if models['comofod'] is None:
+            print("❌ CoMoFoD model not loaded")
+            return None
+        
+        # Step 1: Apply ELA preprocessing (critical for this model)
+        ela_image = convert_to_ela_cv2(img_path, quality=90)
+        if ela_image is None:
+            print(f"⚠️  ELA preprocessing failed for: {img_path}")
+            return None
+        
+        # Step 2: Resize to model input size (128x128)
+        image = cv2.resize(ela_image, (IMG_SIZE_COMOFOD, IMG_SIZE_COMOFOD))
+        
+        # Step 3: Normalize to [0, 1] range
+        image = image / 255.0
+        
+        # Step 4: Add batch dimension (model expects batch_size, height, width, channels)
+        image = np.expand_dims(image, axis=0)
+        
+        # Step 5: Model prediction
+        prediction = models['comofod'].predict(image, verbose=0)[0][0]
+        
+        return float(prediction)
+    
+    except Exception as e:
+        print(f"❌ CoMoFoD prediction error: {str(e)}")
         return None
-    
-    img = cv2.imread(img_path)
-    img = cv2.resize(img, (IMG_SIZE_COMOFOD, IMG_SIZE_COMOFOD))
-    img = img / 255.0
-    img = np.expand_dims(img, axis=0)
-    
-    prediction = models['comofod'].predict(img)[0][0]
-    return prediction
 
 # ====== PDF INTEGRATION WRAPPER FUNCTION ======
 
@@ -543,7 +613,7 @@ def predict_image(img_path):
         
         if pred_forgery is not None and pred_comofod is not None:
             print(f"Forgery Model (MobileNetV2): {pred_forgery:.4f}")
-            print(f"CoMoFoD Model (EfficientNetB0): {pred_comofod:.4f}")
+            print(f"CoMoFoD Model (VGG16 + ELA): {pred_comofod:.4f}")
             
             # ====== IMPROVED ENSEMBLE: MULTI-MODEL VOTING ======
             # Instead of simple average, require agreement from multiple models

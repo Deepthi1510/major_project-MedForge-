@@ -379,6 +379,13 @@ def _process_digital_pdf(pdf_path: str, pdf_data: Dict) -> Dict[str, Any]:
     metadata_analysis = pdf_data.get("metadata_analysis", {})
     structure_analysis = pdf_data.get("structure_analysis", {})
     
+    # Extract computed scores from analysis
+    metadata_score = metadata_analysis.get("score", 0.0)
+    structural_anomaly_score = structure_analysis.get("score", 0.0)
+    
+    # Compute final score as average of both
+    final_score = (metadata_score + structural_anomaly_score) / 2.0
+    
     result = {
         "file_type": "pdf",
         "pdf_type": "digital",
@@ -403,15 +410,20 @@ def _process_digital_pdf(pdf_path: str, pdf_data: Dict) -> Dict[str, Any]:
                 "is_encrypted": structure_analysis.get("is_encrypted", False),
                 "suspicious": structure_analysis.get("suspicious", False),
                 "notes": structure_analysis.get("notes", [])
-            }
+            },
+            "metadata_score": float(metadata_score),
+            "structural_anomaly_score": float(structural_anomaly_score)
         }
     }
     
-    # Determine digital PDF risk status
-    is_suspicious = (metadata_analysis.get("suspicious", False) or
-                    structure_analysis.get("suspicious", False))
+    # Add font analysis if available
+    if structure_analysis.get("font_analysis"):
+        result["pdf_analysis"]["font_analysis"] = structure_analysis.get("font_analysis")
     
-    result["final_score"] = 0.8 if is_suspicious else 0.2
+    # Determine digital PDF risk status based on computed scores
+    is_suspicious = final_score > 0.5  # Threshold: if score > 0.5, flag as suspicious
+    
+    result["final_score"] = float(final_score)
     result["status"] = "SUSPICIOUS" if is_suspicious else "REAL"
     
     return result

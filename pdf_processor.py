@@ -126,6 +126,290 @@ def extract_pdf_metadata(doc) -> Dict:
         }
 
 
+# ====== 3A. FONT ANALYSIS ======
+
+def analyze_font_consistency(doc) -> Dict:
+    """
+    Analyze fonts in PDF for inconsistencies.
+    
+    Args:
+        doc: PyMuPDF document object
+    
+    Returns:
+        {
+            "fonts_found": list of unique fonts,
+            "font_count": int,
+            "suspicious": bool (if multiple different fonts)
+        }
+    """
+    try:
+        unique_fonts = set()
+        
+        # Check first 5 pages or entire document
+        pages_to_check = min(5, len(doc))
+        
+        for page_num in range(pages_to_check):
+            try:
+                page = doc[page_num]
+                text_dict = page.get_text("dict")
+                blocks = text_dict.get("blocks", [])
+                
+                for block in blocks:
+                    if "lines" in block:
+                        for line in block["lines"]:
+                            for span in line.get("spans", []):
+                                font_info = span.get("font", "Unknown")
+                                if font_info:
+                                    unique_fonts.add(font_info)
+            except:
+                pass
+        
+        fonts_list = list(unique_fonts)
+        is_suspicious = len(fonts_list) > 3  # More than 3 different fonts is suspicious
+        
+        return {
+            "fonts_found": fonts_list,
+            "font_count": len(fonts_list),
+            "suspicious": is_suspicious,
+            "reason": f"Multiple fonts detected ({len(fonts_list)}) - potential manipulation" if is_suspicious else "Fonts appear consistent"
+        }
+    
+    except Exception as e:
+        return {
+            "fonts_found": [],
+            "font_count": 0,
+            "suspicious": False,
+            "error": str(e)
+        }
+
+
+# ====== 3B. INCREMENTAL UPDATE DETECTION ======
+
+def detect_incremental_updates(metadata: Dict, structure: Dict, doc) -> Dict:
+    """
+    Detect signs of incremental updates/revisions.
+    
+    Args:
+        metadata: From extract_pdf_metadata()
+        structure: From analyze_pdf_structure()
+        doc: PyMuPDF document object
+    
+    Returns:
+        {
+            "has_updates": bool,
+            "indicators": [list of findings],
+            "score": float (0-1)
+        }
+    """
+    try:
+        indicators = []
+        score = 0.0
+        
+        # Check 1: is_dirty flag
+        if hasattr(doc, 'is_dirty') and doc.is_dirty:
+            indicators.append("Document marked as dirty (modified)")
+            score += 0.3
+        
+        # Check 2: Creation vs Modification date mismatch
+        creation_date = metadata.get("creation_date")
+        modification_date = metadata.get("modification_date")
+        
+        if creation_date and modification_date and creation_date != modification_date:
+            indicators.append("Document has been modified since creation")
+            score += 0.4
+        elif not modification_date and creation_date:
+            # No modification date is suspicious (could be hidden)
+            indicators.append("No modification date recorded (possible manipulation)")
+            score += 0.2
+        
+        # Check 3: Producer/Creator changes
+        creator = (metadata.get("creator") or "").strip()
+        producer = (metadata.get("producer") or "").strip()
+        
+        if creator and producer:
+            # Check if they're very different (indicates multiple tools used)
+            if len(creator) > 5 and len(producer) > 5 and creator.lower() != producer.lower():
+                indicators.append(f"Different creator and producer detected (possible multi-tool editing)")
+                score += 0.2
+        
+        return {
+            "has_updates": score > 0,
+            "indicators": indicators if indicators else ["No signs of incremental updates"],
+            "score": min(1.0, score)  # Cap at 1.0
+        }
+    
+    except Exception as e:
+        return {
+            "has_updates": False,
+            "indicators": [f"Error analyzing updates: {str(e)}"],
+            "score": 0.0
+        }
+
+
+# ====== 3C. COMPUTE METADATA SCORE ======
+
+def compute_metadata_score(metadata: Dict, analysis: Dict) -> float:
+    """
+    Compute a numeric metadata anomaly score (0 to 1).
+    
+    Args:
+        metadata: From extract_pdf_metadata()
+        analysis: From analyze_metadata()
+    
+    Returns:
+        float: Score 0 (normal) to 1 (highly suspicious)
+    """
+    try:
+        score = 0.0
+        
+        # Design software penalty: +0.6
+        design_software = ["photoshop", "illustrator", "gimp", "inkscape", "coreldraw", "canva"]
+        creator = (metadata.get("creator") or "").lower()
+        producer = (metadata.get("producer") or "").lower()
+        
+        if any(tool in creator for tool in design_software):
+            score += 0.6
+        if any(tool in producer for tool in design_software):
+            score += 0.6
+        
+        # Missing creator/producer: +0.3
+        if not creator and not producer:
+            score += 0.3
+        elif not creator or not producer:
+            score += 0.15
+        
+        # Missing creation date: +0.25
+        if not metadata.get("creation_date"):
+            score += 0.25
+        
+        # Large time gap between creation and modification: +0.2
+        creation_date = metadata.get("creation_date")
+        modification_date = metadata.get("modification_date")
+        
+        if creation_date and modification_date:
+            try:
+                creation = datetime.strptime(creation_date, "%Y-%m-%d %H:%M")
+                modification = datetime.strptime(modification_date, "%Y-%m-%d %H:%M")
+                time_diff = (modification - creation).total_seconds()
+                
+                if time_diff > (30 * 24 * 3600):
+                    score += 0.2
+            except:
+                pass
+        
+        return min(1.0, score)
+    
+    except Exception as e:
+        return 0.0
+
+
+# ====== 3D. COMPUTE INCREMENTAL UPDATE SCORE ======
+
+def compute_incremental_update_score(metadata: Dict, doc) -> float:
+    """
+    Compute incremental update detection score using MULTIPLE SIGNALS.
+    
+    Enhanced detection using:
+    1. Metadata date comparison (creation vs modification)
+    2. Creator vs Producer mismatch
+    3. Internal PDF structure (xref_length)
+    4. is_dirty flag
+    
+    Args:
+        metadata: From extract_pdf_metadata()
+        doc: PyMuPDF document object
+    
+    Returns:
+        float: Score 0 (no updates) to 1 (extensive modifications)
+    """
+    try:
+        score = 0.0
+        
+        # Signal 1: Metadata date comparison
+        creation_date = metadata.get("creation_date")
+        modification_date = metadata.get("modification_date")
+        
+        if creation_date and modification_date and creation_date != modification_date:
+            score += 0.4  # Document was modified after creation
+        elif not modification_date and creation_date:
+            score += 0.1  # Missing modification date (minor flag)
+        
+        # Signal 2: Creator vs Producer mismatch
+        creator = (metadata.get("creator") or "").strip().lower()
+        producer = (metadata.get("producer") or "").strip().lower()
+        
+        if creator and producer and creator != producer:
+            # Different tools used suggests multi-step editing
+            score += 0.3
+        
+        # Signal 3: Internal structure check (xref_length indicates multiple saves)
+        try:
+            xref_count = doc.xref_length()
+            # Typical PDFs have 1-3 xrefs. High counts suggest multiple incremental updates
+            if xref_count > 10:
+                score += 0.3
+            elif xref_count > 5:
+                score += 0.15
+        except:
+            pass  # xref_length not available, skip this check
+        
+        # Signal 4: is_dirty flag (basic modification indicator)
+        if hasattr(doc, 'is_dirty') and doc.is_dirty:
+            score += 0.1  # Minor addition (other signals are more reliable)
+        
+        return min(1.0, score)
+    
+    except Exception as e:
+        return 0.0
+
+
+# ====== 3E. COMPUTE STRUCTURAL SCORE ======
+
+def compute_structural_score(structure: Dict, doc, metadata: Dict = None) -> float:
+    """
+    Compute a numeric structural anomaly score (0 to 1).
+    
+    Combines basic structural anomalies with enhanced incremental update detection.
+    
+    Args:
+        structure: From analyze_pdf_structure()
+        doc: PyMuPDF document object
+        metadata: From extract_pdf_metadata() (optional, for enhanced detection)
+    
+    Returns:
+        float: Score 0 (normal) to 1 (highly suspicious)
+    """
+    try:
+        score = 0.0
+        
+        # Basic structural checks
+        # Encryption: +0.4
+        if structure.get("is_encrypted"):
+            score += 0.4
+        
+        # Abnormal page count: +0.3
+        num_pages = structure.get("num_pages", 0)
+        if num_pages > 10:
+            score += 0.3
+        elif num_pages == 0:
+            score += 0.3
+        
+        # Enhanced incremental update detection: +up to 0.3
+        if metadata:
+            incremental_score = compute_incremental_update_score(metadata, doc)
+            # Cap the incremental score contribution to 0.3 to maintain balance
+            score += min(0.3, incremental_score)
+        else:
+            # Fallback to basic is_dirty check if metadata not available
+            if hasattr(doc, 'is_dirty') and doc.is_dirty:
+                score += 0.3
+        
+        return min(1.0, score)
+    
+    except Exception as e:
+        return 0.0
+
+
 # ====== 3. METADATA ANALYSIS ======
 
 def analyze_metadata(metadata: Dict) -> Dict:
@@ -203,10 +487,18 @@ def analyze_metadata(metadata: Dict) -> Dict:
                 risk_level = "medium"
             suspicious = True
         
+        # Compute numeric score
+        score = compute_metadata_score(metadata, {
+            "suspicious": suspicious,
+            "risk_level": risk_level,
+            "reasons": suspicious_reasons
+        })
+        
         return {
             "suspicious": suspicious,
             "risk_level": risk_level,
-            "reasons": suspicious_reasons if suspicious_reasons else ["No suspicious patterns detected"]
+            "reasons": suspicious_reasons if suspicious_reasons else ["No suspicious patterns detected"],
+            "score": score
         }
     
     except Exception as e:
@@ -214,13 +506,14 @@ def analyze_metadata(metadata: Dict) -> Dict:
         return {
             "suspicious": None,
             "risk_level": "unknown",
-            "reasons": [f"Analysis error: {str(e)}"]
+            "reasons": [f"Analysis error: {str(e)}"],
+            "score": 0.0
         }
 
 
 # ====== 4. PDF STRUCTURE ANALYSIS ======
 
-def analyze_pdf_structure(doc) -> Dict:
+def analyze_pdf_structure(doc, metadata: Dict = None) -> Dict:
     """
     Analyze PDF structure for anomalies.
     
@@ -229,14 +522,18 @@ def analyze_pdf_structure(doc) -> Dict:
     - Multiple revisions (incremental updates indicate tampering)
     - PDF version
     - Encryption status
+    - Incremental update patterns (enhanced detection)
     
     Args:
         doc: PyMuPDF document object
+        metadata: From extract_pdf_metadata() (optional, for enhanced detection)
     
     Returns:
         {
             "suspicious": True/False,
-            "notes": [list of findings]
+            "notes": [list of findings],
+            "score": float,
+            "font_analysis": {}
         }
     """
     try:
@@ -275,18 +572,38 @@ def analyze_pdf_structure(doc) -> Dict:
         if not notes:
             notes.append("PDF structure appears normal")
         
-        return {
+        # Compute numeric structural anomaly score with enhanced incremental detection
+        score = compute_structural_score({
             "suspicious": suspicious,
             "num_pages": num_pages,
             "is_encrypted": doc.is_encrypted,
             "notes": notes
+        }, doc, metadata)
+        
+        # Analyze font consistency
+        font_analysis = analyze_font_consistency(doc)
+        if font_analysis.get("suspicious"):
+            score += 0.2  # Add font inconsistency to score
+            score = min(1.0, score)
+        
+        return {
+            "suspicious": suspicious,
+            "num_pages": num_pages,
+            "is_encrypted": doc.is_encrypted,
+            "notes": notes,
+            "score": score,
+            "font_analysis": font_analysis
         }
     
     except Exception as e:
         print(f"⚠️  Error analyzing PDF structure: {str(e)}")
         return {
             "suspicious": None,
-            "notes": [f"Analysis error: {str(e)}"]
+            "notes": [f"Analysis error: {str(e)}"],
+            "num_pages": None,
+            "is_encrypted": None,
+            "score": 0.0,
+            "font_analysis": {}
         }
 
 
@@ -566,7 +883,7 @@ def process_pdf(file_path: str, image_processor=None) -> Dict:
             result["metadata_analysis"] = metadata_analysis
             
             print("📐 Analyzing PDF structure...")
-            structure_analysis = analyze_pdf_structure(doc)
+            structure_analysis = analyze_pdf_structure(doc, metadata)
             result["structure_analysis"] = structure_analysis
             
             # Determine overall risk
