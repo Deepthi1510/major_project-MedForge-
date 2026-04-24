@@ -47,9 +47,9 @@ except ImportError:
 try:
     from pdf_processor import process_pdf, is_pdf_file
     PDF_MODULE_AVAILABLE = True
-except ImportError:
+except Exception as e:
     PDF_MODULE_AVAILABLE = False
-    print("⚠️  Warning: pdf_processor.py module not available")
+    print(f"⚠️  Warning: pdf_processor.py module not available - {type(e).__name__}: {e}")
 
 # OCR
 try:
@@ -323,11 +323,18 @@ def _process_scanned_pdf(pdf_path: str, pages_data: List[Dict]) -> Dict[str, Any
         "file_path": pdf_path,
         "pages_count": len(pages_data),
         "pages": pages_data,
+        "models": {
+            "forgery": None,
+            "comofod": None,
+            "embedding": None
+        },
         "status": "success"
     }
     
-    # Aggregate scores
-    all_scores = []
+    # Aggregate scores from all pages
+    forgery_scores = []
+    comofod_scores = []
+    embedding_scores = []
     all_votes = 0
     all_votes_total = 0
     
@@ -335,11 +342,11 @@ def _process_scanned_pdf(pdf_path: str, pages_data: List[Dict]) -> Dict[str, Any
         if "predictions" in page and page["predictions"]:
             preds = page["predictions"]
             if preds.get("forgery") is not None:
-                all_scores.append(preds["forgery"])
+                forgery_scores.append(preds["forgery"])
             if preds.get("comofod") is not None:
-                all_scores.append(preds["comofod"])
-            if preds.get("ensemble") is not None:
-                all_scores.append(preds["ensemble"])
+                comofod_scores.append(preds["comofod"])
+            if preds.get("embedding") is not None:
+                embedding_scores.append(preds["embedding"])
         
         if "votes" in page:
             all_votes += page["votes"].get("total_fake_votes", 0)
@@ -348,7 +355,16 @@ def _process_scanned_pdf(pdf_path: str, pages_data: List[Dict]) -> Dict[str, Any
             if page["verdict"] == "FAKE":
                 all_votes_total += 1
     
+    # Compute average scores for each model
+    if forgery_scores:
+        result["models"]["forgery"] = float(np.mean(forgery_scores))
+    if comofod_scores:
+        result["models"]["comofod"] = float(np.mean(comofod_scores))
+    if embedding_scores:
+        result["models"]["embedding"] = float(np.mean(embedding_scores))
+    
     # Compute overall verdict
+    all_scores = forgery_scores + comofod_scores + embedding_scores
     if all_scores:
         final_score = float(np.mean(all_scores))
         threshold = len(pages_data) / 2
@@ -359,6 +375,9 @@ def _process_scanned_pdf(pdf_path: str, pages_data: List[Dict]) -> Dict[str, Any
     
     result["final_score"] = final_score
     result["status"] = status
+    result["confidence"] = final_score * 100  # Convert to percentage
+    result["verdict_votes"] = all_votes_total
+    result["verdict_votes_total"] = len(pages_data)
     result["pages_flagged_as_suspicious"] = all_votes_total
     
     return result
@@ -392,6 +411,10 @@ def _process_digital_pdf(pdf_path: str, pdf_data: Dict) -> Dict[str, Any]:
         "file_name": os.path.basename(pdf_path),
         "file_path": pdf_path,
         "status": "success",
+        "models": {
+            "metadata_analysis": float(metadata_score),
+            "structure_analysis": float(structural_anomaly_score)
+        },
         "pdf_analysis": {
             "metadata": {
                 "creator": metadata.get("creator"),
@@ -425,6 +448,9 @@ def _process_digital_pdf(pdf_path: str, pdf_data: Dict) -> Dict[str, Any]:
     
     result["final_score"] = float(final_score)
     result["status"] = "SUSPICIOUS" if is_suspicious else "REAL"
+    result["confidence"] = final_score * 100  # Convert to percentage
+    result["verdict_votes"] = 1 if is_suspicious else 0
+    result["verdict_votes_total"] = 1
     
     return result
 

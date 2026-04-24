@@ -22,9 +22,9 @@ import os
 try:
     from pdf_processor import process_pdf, is_pdf_file
     PDF_PROCESSOR_AVAILABLE = True
-except ImportError:
+except Exception as e:
     PDF_PROCESSOR_AVAILABLE = False
-    print("⚠️  PDF processor module not available. Install PyMuPDF: pip install PyMuPDF pillow")
+    print(f"⚠️  PDF processor module not available - {type(e).__name__}: {e}")
 
 # Suppress TensorFlow warnings
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
